@@ -3,3 +3,6 @@ __pycache__
 config.py
 *.json
 poetry.lock
+
+.venv/
+*.pid
