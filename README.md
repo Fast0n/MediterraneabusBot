@@ -17,3 +17,19 @@ This is an unofficial bot developed to learn. Mediterraneabus S.p.A. is not resp
 
 This program comes with ABSOLUTELY NO WARRANTY.
 This is free software, and you are welcome to redistribute it.
+
+## Installazione
+
+Requisiti: Python 3.10+ e [Poetry](https://python-poetry.org/).
+
+```bash
+git clone https://github.com/Fast0n/MediterraneabusBot.git
+cd MediterraneabusBot
+cp config-dist.py config.py   # inserisci il token del bot
+poetry install
+poetry run python run.py
+```
+
+In alternativa senza Poetry: `pip install -r requirements.txt`.
+
+L'elenco delle fermate viene salvato in `data.json` e aggiornato al massimo una volta al giorno.

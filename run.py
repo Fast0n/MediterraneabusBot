@@ -1,10 +1,8 @@
 import json
 import logging
-import os
-import os.path
 import re
 import time
-from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import requests
@@ -30,29 +28,40 @@ DEPARTURE, ARRIVAL, MAKELIST = range(3)
 bot = Bot(token)
 
 
+DATA_FILE = Path(__file__).resolve().parent / "data.json"
+DATA_MAX_AGE = 24 * 60 * 60  # aggiorna le fermate al massimo una volta al giorno
+REQUEST_TIMEOUT = 15
+
+
 def generateJsonSelect():
+    """Restituisce l'elenco delle fermate, usando data.json come cache."""
 
-    if not Path(os.getcwd() + "/data.json").is_file():
-        url = f"https://{website_url}/"
-        response = requests.request("GET", url)
+    if DATA_FILE.is_file() and time.time() - DATA_FILE.stat().st_mtime < DATA_MAX_AGE:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
 
-        soup = BeautifulSoup(response.text, 'html.parser')
+    url = f"https://{website_url}/"
+    response = requests.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
 
-        for item in soup.find_all('script'):
-            if 'connections[widget_id]' in item.text:
-                script = re.findall(
-                    "connections\[widget_id\] = \[(.*)\]", str(item))[0]
+    soup = BeautifulSoup(response.text, 'html.parser')
 
-                obj = open(os.getcwd() + "/data.json", "w")
-                obj.write(json.dumps(json.loads("["+script+"]"), indent=3))
-                obj.close()
-                with open(os.getcwd() + "/data.json", "r") as f:
-                    readData = json.load(f)
-                return(readData)
-    else:
+    for item in soup.find_all('script'):
+        if 'connections[widget_id]' in item.text:
+            script = re.findall(
+                r"connections\[widget_id\] = \[(.*)\]", str(item))[0]
+            data = json.loads("[" + script + "]")
+            with open(DATA_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=3)
+            return data
 
-        os.remove(os.getcwd() + "/data.json")
-        return generateJsonSelect()
+    # Sito cambiato: se esiste una cache vecchia meglio quella che niente
+    if DATA_FILE.is_file():
+        logger.warning("Fermate non trovate sul sito, uso la cache esistente")
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    raise RuntimeError("Impossibile ricavare l'elenco delle fermate dal sito")
 
 
 def markup_departure():
@@ -123,7 +132,8 @@ def arrival(update: Update, context):
         )
 
         return MAKELIST
-    except:
+    except Exception as e:
+        logger.warning("Partenza non valida: %s", e)
         return DEPARTURE
 
 
@@ -135,10 +145,22 @@ def makelist(update, context):
 
     context.user_data['arrival'] = update.message.text
     # take info from url
-    URL = f"https://{api_url}/search/weekly?departure={context.user_data['departure']}&arrival={context.user_data['arrival']}&excludeExternals=false"
+    URL = f"https://{api_url}/search/weekly"
+    params = {
+        "departure": context.user_data['departure'],
+        "arrival": context.user_data['arrival'],
+        "excludeExternals": "false",
+    }
 
-    response = requests.get(URL).json()
-    result = json.loads(json.dumps(response))
+    try:
+        response = requests.get(URL, params=params, timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        result = response.json()
+    except (requests.RequestException, ValueError) as e:
+        logger.error("Errore API orari: %s", e)
+        update.message.reply_text("*Servizio orari non raggiungibile, riprova più tardi*",
+                                  parse_mode=ParseMode.MARKDOWN, reply_markup=ReplyKeyboardRemove())
+        return ConversationHandler.END
 
     if len(result) == 0:
         update.message.reply_text("*Non è stato trovato nessun risultato*",  parse_mode=ParseMode.MARKDOWN,
@@ -151,8 +173,8 @@ def makelist(update, context):
             departureName = getNameByID(result[i]['data']['departure'])
             arrivalName = getNameByID(result[i]['data']['arrival'])
 
-            departureTime = f"{str(result[i]['data']['departureTime']['hours']).zfill(2)}:{str(result[0]['data']['departureTime']['minutes']).zfill(2)}"
-            arrivalTime = f"{str(result[i]['data']['arrivalTime']['hours']).zfill(2)}:{str(result[0]['data']['arrivalTime']['minutes']).zfill(2)}"
+            departureTime = f"{str(result[i]['data']['departureTime']['hours']).zfill(2)}:{str(result[i]['data']['departureTime']['minutes']).zfill(2)}"
+            arrivalTime = f"{str(result[i]['data']['arrivalTime']['hours']).zfill(2)}:{str(result[i]['data']['arrivalTime']['minutes']).zfill(2)}"
 
             final_message += f"\n\n🚌{departureName}\n📍{arrivalName}*\n🕜 Orario {departureTime} - {arrivalTime}*"
 
@@ -175,6 +197,7 @@ def dona(update, context):
                               "🍺 Se sei soddisfatto offri una birra allo sviluppatore 🍺", parse_mode=ParseMode.MARKDOWN, reply_markup=ReplyKeyboardRemove())
 
 
+@lru_cache(maxsize=512)
 def getNameByID(ID):
     url = f"https://{api_url}/Stops/manyById"
 
@@ -185,9 +208,10 @@ def getNameByID(ID):
         'Accept': 'application/json',
     }
 
-    response = requests.request(
-        "POST", url, headers=headers, data=payload).json()
-    result = json.loads(json.dumps(response))
+    response = requests.post(url, headers=headers, data=payload,
+                             timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    result = response.json()
     return result[0]["shortDescription"]
 
 
@@ -199,7 +223,6 @@ def main():
     updater = Updater(token, use_context=True)
     dp = updater.dispatcher
 
-    # Add conversation handler with the states GENDER, PHOTO, LOCATION and BIO
     conv_handler = ConversationHandler(
         entry_points=[MessageHandler(Filters.text & (~Filters.regex(
             '^(/start)$') & (~Filters.regex('^(/dona)$'))), departure)],
